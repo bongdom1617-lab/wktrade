@@ -8,6 +8,7 @@
  */
 
 import http from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import net from "node:net";
 
 const LISTEN_HOST = process.env.GATEWAY_HOST || "127.0.0.1";
@@ -16,6 +17,22 @@ const BACKEND_HOST = process.env.BACKEND_HOST || "127.0.0.1";
 const BACKEND_PORT = Number(process.env.BACKEND_PORT || 8000);
 const FRONTEND_HOST = process.env.FRONTEND_HOST || "127.0.0.1";
 const FRONTEND_PORT = Number(process.env.FRONTEND_PORT || 3000);
+
+const accessPassword = process.env.WKTRADE_ACCESS_PASSWORD;
+const mustAuthenticate = !["127.0.0.1", "::1", "localhost"].includes(LISTEN_HOST);
+if (mustAuthenticate && (!accessPassword || accessPassword.length < 20)) {
+  throw new Error("Set WKTRADE_ACCESS_PASSWORD (at least 20 characters) before exposing the gateway.");
+}
+const expectedAuth = accessPassword
+  ? Buffer.from("Basic " + Buffer.from("wktrade:" + accessPassword).toString("base64"))
+  : null;
+const challenge = 'Basic realm="WKTrade", charset="UTF-8"';
+function authorized(req) {
+  if (!expectedAuth) return true;
+  const actual = Buffer.from(req.headers.authorization || "");
+  return actual.length === expectedAuth.length && timingSafeEqual(actual, expectedAuth);
+}
+
 
 function isBackendPath(urlPath = "/") {
   return (
@@ -30,13 +47,29 @@ function isBackendPath(urlPath = "/") {
   );
 }
 
-const server = http.createServer((clientReq, clientRes) => {
+const server = http.createServer(async (clientReq, clientRes) => {
   const urlPath = clientReq.url || "/";
+  if (urlPath === "/_host_health" && (clientReq.method === "GET" || clientReq.method === "HEAD")) {
+    const children = await Promise.allSettled([
+      fetch(`http://${FRONTEND_HOST}:${FRONTEND_PORT}/`, { method: "HEAD", signal: AbortSignal.timeout(1500) }),
+      fetch(`http://${BACKEND_HOST}:${BACKEND_PORT}/api/health`, { signal: AbortSignal.timeout(1500) }),
+    ]);
+    const ready = children.every(x => x.status === "fulfilled" && x.value.ok);
+    clientRes.writeHead(ready ? 200 : 503, { "Content-Type": "text/plain" });
+    clientRes.end(ready ? "ok" : "starting");
+    return;
+  }
+  if (!authorized(clientReq)) {
+    clientRes.writeHead(401, { "WWW-Authenticate": challenge, "Cache-Control": "no-store" });
+    clientRes.end("WKTrade sign-in required");
+    return;
+  }
   const toBackend = isBackendPath(urlPath);
   const targetHost = toBackend ? BACKEND_HOST : FRONTEND_HOST;
   const targetPort = toBackend ? BACKEND_PORT : FRONTEND_PORT;
 
   const headers = { ...clientReq.headers };
+  delete headers.authorization;
   headers["x-forwarded-host"] = clientReq.headers.host || `${LISTEN_HOST}:${LISTEN_PORT}`;
   headers["x-forwarded-proto"] = clientReq.headers["x-forwarded-proto"] || "http";
   headers.host = `${targetHost}:${targetPort}`;
@@ -77,6 +110,10 @@ const server = http.createServer((clientReq, clientRes) => {
 // Transparent bidirectional WebSocket upgrade tunneling (/ws/market -> FastAPI :8000)
 server.on("upgrade", (req, clientSocket, head) => {
   const urlPath = req.url || "/";
+  if (!authorized(req)) {
+    clientSocket.end(`HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: ${challenge}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    return;
+  }
   const toBackend = isBackendPath(urlPath);
   const targetHost = toBackend ? BACKEND_HOST : FRONTEND_HOST;
   const targetPort = toBackend ? BACKEND_PORT : FRONTEND_PORT;
@@ -87,6 +124,7 @@ server.on("upgrade", (req, clientSocket, head) => {
     for (let i = 0; i < rawHeaders.length; i += 2) {
       const k = rawHeaders[i];
       const v = rawHeaders[i + 1];
+      if (k.toLowerCase() === "authorization") continue;
       if (k.toLowerCase() === "host") {
         rawReq += `Host: ${targetHost}:${targetPort}\r\n`;
       } else {

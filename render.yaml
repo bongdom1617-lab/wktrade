@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: wktrade
+    runtime: docker
+    plan: free
+    autoDeployTrigger: "off"
+    region: singapore
+    healthCheckPath: /_host_health
+    envVars:
+      - key: WKTRADE_ACCESS_PASSWORD
+        generateValue: true
